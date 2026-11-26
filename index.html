@@ -321,7 +321,7 @@
   let player = null;
   try { player = JSON.parse(store.get("olimpo9mm-player") || "null"); } catch (e) { player = null; }
   if (player && !/@9mm\.com\.br$/.test(player.email || "")) player = null;
-  function bests() { try { return JSON.parse(store.get("olimpo9mm-v2-bests-" + (player ? player.email : "anon")) || "[0,0,0,0,0]"); } catch (e) { return [0, 0, 0, 0, 0]; } }
+  function bests() { let b; try { b = JSON.parse(store.get("olimpo9mm-v2-bests-" + (player ? player.email : "anon")) || "[0,0,0,0,0]"); } catch (e) { b = [0, 0, 0, 0, 0]; } const sv = rankData && rankData.eu && rankData.eu.melhor; return sv ? b.map((v, i) => Math.max(v || 0, Number(sv[i]) || 0)) : b; }
   function saveBest(i, s) { const b = bests(); if (s > b[i]) { b[i] = s; store.set("olimpo9mm-v2-bests-" + player.email, JSON.stringify(b)); return true; } return false; }
   // ---------- ranking online (planilha do Google) ----------
   const API = "https://script.google.com/macros/s/AKfycbzs5Ut1MEHeQFPg3mSfzZws6Vpv2ME1zugjatTL-Ao8oyZ9lxBOx2nvkkbSKFK14fi0AA/exec";
@@ -332,14 +332,19 @@
   async function postScore(item) {
     const r = await fetch(API, { method: "POST", body: JSON.stringify(item) });
     const d = await r.json();
-    if (!d || d.ok === false) throw Object.assign(new Error((d && d.erro) || "Erro"), { final: true });
+    if (!d || d.ok === false) {
+      const msg = String((d && d.erro) || "");
+      // só descarta quando o servidor recusa os dados (e-mail inválido, prazo encerrado); qualquer outro erro tenta de novo depois
+      const recusa = /e-?mail|prazo|encerr|fech|inv[aá]lid/i.test(msg);
+      throw Object.assign(new Error(msg || "Erro"), { final: recusa });
+    }
     return d;
   }
   async function flushQueue() {
     let q = queue(), last = null;
     while (q.length) {
       try { last = await postScore(q[0]); }
-      catch (e) { if (!e.final) break; }
+      catch (e) { if (!e.final) { q[0].tries = (q[0].tries || 0) + 1; if (q[0].tries < 30) { setQueue(q); break; } } }
       q.shift(); setQueue(q);
     }
     return last;
@@ -362,7 +367,7 @@
     } catch (e) { rankState = "erro"; }
     refreshRanks();
   }
-  function refreshRanks() { renderRank($("endRank"), $("endRankStatus")); renderRank($("menuRank"), $("menuRankStatus")); }
+  function refreshRanks() { renderRank($("endRank"), $("endRankStatus")); renderRank($("menuRank"), $("menuRankStatus")); if (player && !$("scrMenu").hidden) renderMenu(); }
   function renderRank(el, status) {
     document.querySelectorAll(".rexplain").forEach((p) => p.textContent = "Ranking geral: soma do seu melhor resultado em cada uma das cinco fases. Os três primeiros ganham prêmio na festa.");
     el.textContent = "";
@@ -500,8 +505,8 @@
       cols = Math.floor((W - pad * 2) / cell); rows = Math.floor(availH / cell);
       ox = Math.round((W - cols * cell) / 2); oy = Math.round(HUD + 6 * S + (availH - rows * cell) / 2);
     }
-    function freeCell() { let p; do { p = { x: Math.floor(Math.random() * cols), y: Math.floor(Math.random() * rows) }; } while (snake.some((s) => s.x === p.x && s.y === p.y) || (food && food.x === p.x && food.y === p.y) || (cafe && cafe.x === p.x && cafe.y === p.y)); return p; }
-    function placeFood() { food = null; food = freeCell(); }
+    function freeCell() { if (snake.length + 2 >= cols * rows) return null; let p; do { p = { x: Math.floor(Math.random() * cols), y: Math.floor(Math.random() * rows) }; } while (snake.some((s) => s.x === p.x && s.y === p.y) || (food && food.x === p.x && food.y === p.y) || (cafe && cafe.x === p.x && cafe.y === p.y)); return p; }
+    function placeFood() { food = null; food = freeCell(); if (!food) finish("A Hidra dominou o Olimpo!"); }
     function headCells() {
       const h = snake[0], dv = VEC[dir], pv = [-dv[1], dv[0]], out = [h];
       const extra = heads() === 1 ? [] : heads() === 2 ? [1] : [1, -1];
@@ -531,7 +536,7 @@
         if (ending) return;
         if (inv > 0) inv -= dt;
         if (cafe) { cafe.life -= dt; if (cafe.life <= 0) cafe = null; }
-        else { cafeT -= dt; if (cafeT <= 0) { cafe = freeCell(); cafe.life = 6; cafeT = 10 + Math.random() * 6; } }
+        else { cafeT -= dt; if (cafeT <= 0) { cafe = freeCell(); if (cafe) cafe.life = 6; cafeT = 10 + Math.random() * 6; } }
         stepT -= dt; step = Math.max(0.07, 0.15 - eaten * 0.003);
         if (stepT > 0) return; stepT = step;
         dir = nextDir;
@@ -563,7 +568,7 @@
         for (let j = 1; j < rows; j++) { ctx.moveTo(ox, oy + j * cell + 0.5); ctx.lineTo(ox + cols * cell, oy + j * cell + 0.5); }
         ctx.stroke();
         ctx.strokeStyle = C.ink; ctx.lineWidth = 2; ctx.strokeRect(ox - 3, oy - 3, cols * cell + 6, rows * cell + 6); ctx.lineWidth = 1; ctx.strokeRect(ox - 8, oy - 8, cols * cell + 16, rows * cell + 16);
-        const p = cell / 8; pix(BMP.env, ox + food.x * cell, oy + food.y * cell + cell * 0.12, p, { "#": C.ink, ".": C.gold });
+        const p = cell / 8; if (food) pix(BMP.env, ox + food.x * cell, oy + food.y * cell + cell * 0.12, p, { "#": C.ink, ".": C.gold });
         if (cafe) {
           const q = cell / 7, cx0 = ox + cafe.x * cell, cy0 = oy + cafe.y * cell, frac = Math.max(0, cafe.life / 6);
           ctx.strokeStyle = cafe.life < 2 ? C.red : C.goldDeep; ctx.lineWidth = 2.5 * S; ctx.beginPath();
@@ -1047,7 +1052,7 @@
     if (!name) { $("loginErr").textContent = "Escreva seu nome para aparecer no ranking."; return; }
     if (!/^[^@\s]+@9mm\.com\.br$/.test(email)) { $("loginErr").textContent = "Use o seu e-mail da 9mm (terminado em @9mm.com.br)."; return; }
     player = { name, email }; store.set("olimpo9mm-player", JSON.stringify(player)); $("loginErr").textContent = "";
-    renderMenu();
+    renderMenu(); fetchRank();
   });
   $("btnLogout").addEventListener("click", () => { store.del("olimpo9mm-player"); player = null; $("inName").value = ""; $("inMail").value = ""; show("scrLogin"); });
   $("btnGo").addEventListener("click", () => startPhase(curIndex));
@@ -1062,7 +1067,7 @@
 
   resize();
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { if (!running) drawIdle(); });
-  if (player) { renderMenu(); flushQueue().catch(() => {}); } else show("scrLogin");
+  if (player) { renderMenu(); fetchRank(); } else show("scrLogin");
 })();
 </script>
 
