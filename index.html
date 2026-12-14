@@ -322,15 +322,18 @@
   try { player = JSON.parse(store.get("olimpo9mm-player") || "null"); } catch (e) { player = null; }
   if (player && !/@9mm\.com\.br$/.test(player.email || "")) player = null;
   function bests() { let b; try { b = JSON.parse(store.get("olimpo9mm-v2-bests-" + (player ? player.email : "anon")) || "[0,0,0,0,0]"); } catch (e) { b = [0, 0, 0, 0, 0]; } const sv = rankData && rankData.eu && rankData.eu.melhor; return sv ? b.map((v, i) => Math.max(v || 0, Number(sv[i]) || 0)) : b; }
+  function localBests() { try { return JSON.parse(store.get("olimpo9mm-v2-bests-" + (player ? player.email : "anon")) || "[0,0,0,0,0]"); } catch (e) { return [0, 0, 0, 0, 0]; } }
   function saveBest(i, s) { const b = bests(); if (s > b[i]) { b[i] = s; store.set("olimpo9mm-v2-bests-" + player.email, JSON.stringify(b)); return true; } return false; }
   // ---------- ranking online (planilha do Google) ----------
   const API = "https://script.google.com/macros/s/AKfycbzs5Ut1MEHeQFPg3mSfzZws6Vpv2ME1zugjatTL-Ao8oyZ9lxBOx2nvkkbSKFK14fi0AA/exec";
   let rankData = null, rankTab = "ouro", rankState = "idle";
   const EXPLAIN = { ouro: "Ranking de Ouro: soma do seu melhor resultado em cada uma das cinco fases.", dedicacao: "Dedicação: soma de todos os pontos de todas as partidas que você jogou." };
-  function queue() { try { return JSON.parse(store.get("olimpo9mm-fila") || "[]"); } catch (e) { return []; } }
+  const novoId = () => Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
+  function queue() { let q; try { q = JSON.parse(store.get("olimpo9mm-fila") || "[]"); } catch (e) { q = []; } q.forEach((x) => { if (!x.id) x.id = novoId(); }); return q; }
   function setQueue(q) { store.set("olimpo9mm-fila", JSON.stringify(q)); }
   async function postScore(item) {
-    const r = await fetch(API, { method: "POST", body: JSON.stringify(item) });
+    // keepalive: o envio termina mesmo se a pessoa fechar o jogo logo depois
+    const r = await fetch(API, { method: "POST", body: JSON.stringify(item), keepalive: true });
     const d = await r.json();
     if (!d || d.ok === false) {
       const msg = String((d && d.erro) || "");
@@ -340,18 +343,36 @@
     }
     return d;
   }
-  async function flushQueue() {
+  // um envio por vez (antes dois envios simultâneos podiam se atropelar)
+  let flushing = null;
+  function flushQueue() { if (!flushing) flushing = doFlush().finally(() => { flushing = null; }); return flushing; }
+  async function doFlush() {
     let q = queue(), last = null;
     while (q.length) {
       try { last = await postScore(q[0]); }
-      catch (e) { if (!e.final) { q[0].tries = (q[0].tries || 0) + 1; if (q[0].tries < 30) { setQueue(q); break; } } }
-      q.shift(); setQueue(q);
+      catch (e) { if (!e.final) { q[0].tries = (q[0].tries || 0) + 1; if (q[0].tries < 200) { setQueue(q); break; } } }
+      q = queue(); q.shift(); setQueue(q);
     }
     return last;
   }
+  // se algum recorde ficou só neste aparelho (envio perdido), manda de novo pro Olimpo
+  function syncRecordes() {
+    if (!player || !rankData || !rankData.eu || !rankData.eu.melhor) return false;
+    const loc = localBests(), sv = rankData.eu.melhor, q = queue();
+    let add = false;
+    loc.forEach((v, i) => {
+      v = Number(v) || 0;
+      if (v > (Number(sv[i]) || 0)) {
+        const id = "rec-" + player.email + "-" + (i + 1) + "-" + v;
+        if (!q.some((x) => x.id === id || (x.fase === i + 1 && x.pontos >= v))) { q.push({ id, nome: player.name, email: player.email, fase: i + 1, pontos: v, origem: "recorde" }); add = true; }
+      }
+    });
+    if (add) setQueue(q);
+    return add;
+  }
   async function sendScore(fase, pontos) {
     if (!player) return;
-    setQueue(queue().concat([{ nome: player.name, email: player.email, fase: fase + 1, pontos }]));
+    setQueue(queue().concat([{ id: novoId(), nome: player.name, email: player.email, fase: fase + 1, pontos }]));
     rankState = "loading"; refreshRanks();
     try { const d = await flushQueue(); if (d) { rankData = d; rankState = "ok"; } else await fetchRank(); }
     catch (e) { rankState = "erro"; }
@@ -363,10 +384,14 @@
     try {
       await flushQueue();
       const r = await fetch(API + "?email=" + encodeURIComponent(player ? player.email : ""));
-      rankData = await r.json(); rankState = queue().length ? "pendente" : "ok";
+      rankData = await r.json();
+      if (syncRecordes()) { const d = await flushQueue(); if (d) rankData = d; }
+      rankState = queue().length ? "pendente" : "ok";
     } catch (e) { rankState = "erro"; }
     refreshRanks();
   }
+  // tenta de novo a cada 20s enquanto houver pontos na fila
+  setInterval(() => { if (player && queue().length && !flushing) flushQueue().then((d) => { if (d) { rankData = d; rankState = queue().length ? "pendente" : "ok"; refreshRanks(); } }).catch(() => {}); }, 20000);
   function refreshRanks() { renderRank($("endRank"), $("endRankStatus")); renderRank($("menuRank"), $("menuRankStatus")); if (player && !$("scrMenu").hidden) renderMenu(); }
   function renderRank(el, status) {
     document.querySelectorAll(".rexplain").forEach((p) => p.textContent = "Ranking geral: soma do seu melhor resultado em cada uma das cinco fases. Os três primeiros ganham prêmio na festa.");
@@ -1044,7 +1069,7 @@
   window.addEventListener("keydown", (e) => { if (!running || !cur.key) return; if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", " "].includes(e.key)) e.preventDefault(); cur.key(e.key, true); });
   window.addEventListener("keyup", (e) => { if (running && cur.key && cur === PHASES[4]) cur.key(e.key, false); });
   window.addEventListener("resize", resize);
-  document.addEventListener("visibilitychange", () => { last = performance.now(); });
+  document.addEventListener("visibilitychange", () => { last = performance.now(); if (document.visibilityState === "hidden" && player && queue().length) flushQueue().catch(() => {}); });
 
   $("loginForm").addEventListener("submit", (e) => {
     e.preventDefault();
